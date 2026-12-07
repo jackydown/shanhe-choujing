@@ -1,0 +1,6 @@
+streamlit
+numpy
+pandas
+plotly
+akshare==1.20.74
+baostock==0.9.4
