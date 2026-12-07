@@ -12,7 +12,7 @@ from numpy.lib.stride_tricks import sliding_window_view as swv
 from plotly.subplots import make_subplots
 import streamlit as st
 
-VERSION = 'V1.1'
+VERSION = 'V1.2'
 CN = timezone(timedelta(hours=8))
 START = '2022-01-01'          # 筹码估算仍从此时起，与 V1.0 相同
 COL = ['日期', '开盘', '最高', '最低', '收盘', '换手率']
@@ -28,7 +28,10 @@ MAX_TENCENT_PAGES = 5         # 约 3200 根日线，供五档区位使用
 CHIP_PROFIT_LOW = 30          # 获利盘低于此为筹码偏低
 CHIP_PROFIT_HIGH = 70         # 获利盘高于此为筹码偏高
 CHIP_BELOW_COST = 0.05        # 收盘比估算均成本低至少 5%，视为明显低于
-OVERHEAD_MIN = 5              # 旧峰价格带当前占比达到 5% 才作为减仓参考价位
+ZONE_READY_BARS = 999        # MA250 的 750 日分位所需最少日线数
+MIGRATION_WEEKS = 4
+MEAN_MOVE_PCT = 2.0
+BAND_MOVE_PCT = 10.0
 ZONE_LOW = {'低位', '偏低'}
 ZONE_HIGH = {'高位', '偏高'}
 
@@ -132,7 +135,7 @@ def online(code, cutoff):
         try:
             raw = run_with_timeout(lambda p=provider: p(code, cutoff), PROVIDER_TIMEOUT, label)
             d = clean(raw, cutoff)
-            if d.index[-1].date() >= cutoff - timedelta(days=4):
+            if d.index[-1].date() == cutoff:
                 return d, label
             candidates.append((d, label))
             errors.append(f'{label}：最新一根为 {d.index[-1].date()}')
@@ -204,18 +207,23 @@ def sina_closes(code, cutoff):
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=64)
 def online_zone(code, cutoff):
-    """更长的前复权收盘价，只用于五档区位；不改变筹码估算用的短序列。"""
-    errors = []
+    # 先找筹码同日的区位，否则分开显示。
+    errors, candidates = [], []
     for label, fn in [('腾讯 / web.ifzq.gtimg.cn', tencent_closes), ('新浪 / AKShare（区位长序列）', sina_closes)]:
         try:
             s, truncated = run_with_timeout(lambda f=fn: f(code, cutoff), PROVIDER_TIMEOUT, label)
-            if (cutoff - s.index[-1].date()).days > 12:
-                raise ValueError(f'最新一根为 {s.index[-1].date()}，比目标日早超过 12 天')
-            if len(s) < 200:
-                raise ValueError(f'日线不足 200 根（仅 {len(s)} 根）')
-            return s, label, truncated, errors
+            s = s.loc[s.index.normalize() <= pd.Timestamp(cutoff)].sort_index()
+            if s.empty or (cutoff - s.index[-1].date()).days > 12:
+                raise ValueError('没有距筹码日 12 天内的有效日线')
+            if s.index[-1].date() == cutoff and len(s) >= ZONE_READY_BARS:
+                return s, label, truncated, errors
+            candidates.append((s, label, truncated))
+            errors.append(f'{label}：截至 {s.index[-1].date()}，{len(s)} 根日线')
         except Exception as e:
             errors.append(f'{label}：{str(e)[:180]}')
+    if candidates:
+        s, label, truncated = max(candidates, key=lambda x: (x[0].index[-1].date(), len(x[0]) >= ZONE_READY_BARS, len(x[0])))
+        return s, label, truncated, errors
     raise ValueError('\n'.join(errors))
 
 
@@ -263,6 +271,15 @@ def simulate(d, decay=.85):
     return grid, pd.DataFrame(weeks), marks
 
 
+def old_peak_band(grid, reference, current):
+    peak = float(grid[np.argmax(reference)])
+    lo, hi = peak * .95, peak * 1.05
+    mask = (grid >= lo) & (grid <= hi)
+    return {'peak': peak, 'lo': lo, 'hi': hi, 'mask': mask,
+            'previous': float(reference[mask].sum() * 100),
+            'current': float(current[mask].sum() * 100)}
+
+
 def comparisons(grid, weeks, marks):
     now = weeks.iloc[-1]
     old = {}
@@ -271,13 +288,54 @@ def comparisons(grid, weeks, marks):
         if dates.size:
             i = int(dates[-1])
             old[label] = (weeks.iloc[i], marks[i])
-    change = None
-    if '约26周前' in old:
-        r, m = old['约26周前']
-        peak = grid[np.argmax(m)]
-        mask = (grid >= peak * .95) & (grid <= peak * 1.05)
-        change = (peak, float(m[mask].sum() * 100), float(marks[-1][mask].sum() * 100))
+    change = old_peak_band(grid, old['约26周前'][1], marks[-1]) if '约26周前' in old else None
     return now, old, change
+
+
+def migration_snapshot(weeks, marks, change):
+    # 按四个自然周找对照，不拿更早一周替代。
+    cur = weeks.iloc[-1]
+    target = cur['week'] - pd.Timedelta(weeks=MIGRATION_WEEKS)
+    ix = np.flatnonzero(weeks['week'].eq(target).to_numpy())
+    if not ix.size:
+        return None
+    i = int(ix[-1])
+    prev = weeks.iloc[i]
+    mean_pct = float((cur['mean'] / prev['mean'] - 1) * 100)
+    w0, w1 = (float(row['p95'] - row['p05']) for row in (prev, cur))
+    mean_label = '均成本上移' if mean_pct >= MEAN_MOVE_PCT else '均成本下移' if mean_pct <= -MEAN_MOVE_PCT else '均成本变化不大'
+    if w0 == 0:
+        width_label = '成本带变宽' if w1 > 0 else '成本带宽度变化不大'
+    elif w1 <= w0 * (1 - BAND_MOVE_PCT / 100):
+        width_label = '成本带收窄'
+    elif w1 >= w0 * (1 + BAND_MOVE_PCT / 100):
+        width_label = '成本带变宽'
+    else:
+        width_label = '成本带宽度变化不大'
+    band_before = float(marks[i][change['mask']].sum() * 100) if change is not None else None
+    return prev, cur, mean_pct, w0, w1, mean_label, width_label, band_before
+
+
+def price_band_text(change):
+    return f"{change['lo']:.2f}–{change['hi']:.2f} 元"
+
+
+def render_migration(weeks, marks, change):
+    st.subheader('近 4 周成本迁移')
+    snapshot = migration_snapshot(weeks, marks, change)
+    if snapshot is None:
+        st.caption('四周前没有可比的周线读数，暂不判断。')
+        return
+    prev, cur, pct, w0, w1, mean_label, width_label, band_before = snapshot
+    st.markdown(f'**{mean_label}，{width_label}**')
+    st.caption(f"对比实际行情日：{prev['date']:%Y-%m-%d} → {cur['date']:%Y-%m-%d}")
+    st.markdown(f"- 估算均成本：{prev['mean']:.2f} → {cur['mean']:.2f} 元（{pct:+.1f}%）\n"
+                f"- 90% 成本带宽：{w0:.2f} → {w1:.2f} 元")
+    if change is not None:
+        st.markdown(f"- 同一旧峰带（{price_band_text(change)}）："
+                    f"{band_before:.1f}% → {change['current']:.1f}%")
+    else:
+        st.caption('约 26 周前的参考历史不足，暂无旧峰带。')
 
 
 def rsi(s, n):
@@ -360,43 +418,22 @@ def chip_position(cur):
     return '筹码中性', f'获利盘 {profit:.1f}%，收盘相对估算均成本 {(close / mean - 1) * 100:+.1f}%'
 
 
-def _price_band(a, b):
-    if min(a, b) >= 10:
-        return f'{a:.0f}–{b:.0f}'
-    return f'{a:.1f}–{b:.1f}'
-
-
-def overhead_text(cur, change):
-    """旧峰仍在现价上方、且该 ±5% 价格带当前占比 ≥5% 时，作为减仓参考价位。"""
-    if not change:
-        return ''
-    peak, _prev, now = change
-    close, mean = float(cur['close']), float(cur['mean'])
-    if peak <= close or now < OVERHEAD_MIN:
-        return ''
-    if close < mean < peak:
-        band = _price_band(mean, peak)
-    else:
-        band = _price_band(peak * .95, peak * 1.05)
-    return f'上方约 {band} 元仍有估算筹码（约 26 周前主峰附近，当前占比 {now:.1f}%），可作减仓参考价位，不是卖点。'
-
-
-def combined_sentence(tier, chip, cur, change):
-    band = overhead_text(cur, change)
+def combined_sentence(tier, chip, asof_zone, asof_chip):
+    if asof_zone is None:
+        return '五档区位没有可用读数，暂只展示筹码位置。'
+    if asof_zone != asof_chip:
+        return '两项行情日期不同，仅分开观察，暂不合读。'
     if tier == '预热':
-        core = f'区位历史还不够，暂不能判断五档区间；目前是{chip}。'
+        core = f'区位历史还不够，暂只展示{chip}。'
     elif tier in ZONE_LOW and chip == '筹码偏低':
-        core = '两边都偏低，位置参考更一致。'
+        core = '两边都偏低。'
     elif tier in ZONE_HIGH and chip == '筹码偏高':
-        core = '两边都偏高，位置参考更一致。'
-    elif (tier in ZONE_LOW and chip == '筹码偏高') or (tier in ZONE_HIGH and chip == '筹码偏低'):
-        core = f'两边不一致，谨慎参考：区位是{tier}，{chip}。'
+        core = '两边都偏高。'
     elif tier == '中性' and chip == '筹码中性':
-        core = '两边都是中性，位置参考一般。'
+        core = '两边都是中性。'
     else:
-        core = f'一边是{tier}，一边是{chip}，没有形成同向参考，宜谨慎看待。'
-    disc = '区位和筹码都只是位置参考，不是买卖信号。'
-    return ''.join(x for x in (core, band, disc) if x)
+        core = f'区位是{tier}，{chip}，两项位置读数不一致。'
+    return core + '仅作位置参考，不是买卖信号。'
 
 
 def chip_plot(grid, weeks, marks):
@@ -453,12 +490,17 @@ def _zone_state(prices, asof):
     return dict(Z=Z, last=last, tier=tier, score=last['综合分'], days=days, start=start)
 
 
-def render_reading(tier, score, days, start, last, chip, why, cur, change, zone_note):
+def render_reading(zs, chip, why, cur, zone_note):
+    tier, score, days, start, last = (zs[k] for k in ('tier', 'score', 'days', 'start', 'last'))
+    asof_zone = pd.Timestamp(last.name).date() if last is not None else None
+    asof_chip = cur['date'].date()
     st.subheader('综合读数')
     a, b = st.columns(2)
-    if tier == '预热':
+    if asof_zone is None:
+        a.metric('五档区位', '暂无数据')
+    elif tier == '预热':
         a.metric('五档区位', '预热')
-        a.caption('历史不足（约需 890 个交易日）才能判断区位。')
+        a.caption(f'历史不足，约需 {ZONE_READY_BARS} 个交易日才能判断区位。')
     else:
         a.metric('五档区位', tier, delta=None)
         stay = f'已持续 {days} 个交易日'
@@ -471,9 +513,16 @@ def render_reading(tier, score, days, start, last, chip, why, cur, change, zone_
             a.caption(f"价格分位 {last['价格分位']:.0f} · RSI135 分位 {last['RSI135分位']:.0f} · "
                       f"MA250 偏离分位 {last['MA250偏离分位']:.0f}"
                       f"（RSI135={last['RSI135']:.1f}，偏离 MA250 {last['偏离MA250%']:.1f}%）")
+    if asof_zone is not None:
+        a.caption(f'区位截至 {asof_zone}')
     b.metric('筹码位置', chip)
     b.caption(why)
-    st.info(combined_sentence(tier, chip, cur, change))
+    b.caption(f'筹码截至 {asof_chip}')
+    sentence = combined_sentence(tier, chip, asof_zone, asof_chip)
+    if asof_zone is not None and asof_zone != asof_chip:
+        st.warning(sentence)
+    else:
+        st.info(sentence)
     if zone_note:
         st.caption(zone_note)
     st.caption('五档区位沿用猎手 V4.2 的价格类规则；筹码位置由本页的获利盘和均成本得出。都只是位置参考，不是买卖信号。')
@@ -517,14 +566,15 @@ def main():
                 grid, weeks, marks = simulate(d)
                 zone_note, zone_errors = '', []
                 try:
-                    prices, zsrc, truncated, zone_errors = online_zone(code, cutoff)
-                    zs = _zone_state(prices, weeks.iloc[-1]['date'])
+                    asof_chip = weeks.iloc[-1]['date']
+                    prices, zsrc, truncated, zone_errors = online_zone(code, asof_chip.date())
+                    zs = _zone_state(prices, asof_chip)
                     zone_note = f'区位行情：{zsrc} ｜ {prices.index[0].date()} 至 {prices.index[-1].date()} ｜ {len(prices)} 根日线'
                     if truncated:
                         zone_note += '。更早的日线未取全（约 3000 根上限），一般仍够判断区位。'
                 except (ValueError, KeyError, OSError) as zexc:
                     zs = _zone_state(pd.Series(dtype=float, name='收盘'), weeks.iloc[-1]['date'])
-                    zone_note = '区位长序列未能取得，五档区位暂记为预热。'
+                    zone_note = '未取得可用的区位长序列。'
                     zone_errors = [str(zexc)]
             st.session_state['chips'] = (code, cutoff, source, d.index[0].date(),
                                          grid, weeks, marks, zs, zone_note, zone_errors)
@@ -544,11 +594,10 @@ def main():
     if cur['date'].date() < cutoff - timedelta(days=4):
         st.warning('最新行情早于目标周。可能是节假日、停牌或数据延迟，不当作目标周的读数。')
     elif cur['date'].date() != cutoff:
-        st.caption('目标周五没有读到该股日线，估算仅截至上面显示的行情日期。')
+        st.caption('目标周五没有读到该股日线，可能是休市、停牌或数据延迟；估算仅截至上方显示的最后一根日线。')
     if len(old) < 2:
         st.info('历史不足时，只画已有的时点，不拿第一周冒充历史对照。')
-    render_reading(zs['tier'], zs['score'], zs['days'], zs['start'], zs['last'],
-                   chip, why, cur, change, zone_note)
+    render_reading(zs, chip, why, cur, zone_note)
     if zone_errors:
         with st.expander('查看区位取数原因'):
             st.text('\n'.join(zone_errors))
@@ -557,11 +606,15 @@ def main():
     b.metric('估算平均成本', f"{cur['mean']:.2f} 元")
     a.metric('估算获利盘占比', f"{cur['profit']:.1f}%")
     b.metric('90% 估算成本区间', f"{cur['p05']:.2f}–{cur['p95']:.2f}")
+    render_migration(weeks, marks, change)
     st.plotly_chart(chip_plot(grid, weeks, marks), config={'displayModeBar': False, 'scrollZoom': False})
-    if change:
-        p, prev, now = change
-        st.markdown(f"**旧峰价格带占比：{prev:.1f}% → {now:.1f}%**")
-        st.caption(f"以约 26 周前的主峰 {p:.2f} 元为中心，上下各 5% 的同一价格带。不代表原持有人留仓。")
+    if change is not None:
+        position = '上方' if change['lo'] > cur['close'] else '下方' if change['hi'] < cur['close'] else '现价所在的'
+        st.markdown(f"**{position}旧成本带 {price_band_text(change)}："
+                    f"估算占比 {change['previous']:.1f}% → {change['current']:.1f}%**")
+        ref_day = old['约26周前'][0]['date']
+        st.caption(f"对比 {ref_day:%Y-%m-%d} 与当前。以当时的主峰 {change['peak']:.2f} 元为中心，"
+                   "上下各 5%。不代表原持有人留仓，也不是买卖价位。")
     with st.expander('看周线与成本变化', expanded=False):
         st.plotly_chart(trend_plot(weeks), config={'displayModeBar': False, 'scrollZoom': False})
     view = weeks[['date', 'close', 'mean', 'profit', 'p05', 'p95', 'width90']].copy()
@@ -574,6 +627,9 @@ def main():
         st.write('筹码：使用前复权日线和当日换手率，起始于 2022-01-01（与 V1.0 相同）。按日以同一比例减少旧分布并加入新分布：比例为当日换手率（最多 100%）× 0.85。新分布在当日高低价之间做三角近似，最终按周观察。')
         st.write('筹码位置：获利盘低于 30%，或收盘比估算均成本低至少 5%，记为筹码偏低；获利盘高于 70%，记为筹码偏高；其余为筹码中性。')
         st.write('五档区位：与猎手 V4.2 相同，用更长的前复权收盘价（优先腾讯分页，约 3000 根）。三项为价格分位（500/750 日均值）、RSI135 分位（750 日）、MA250 偏离分位（750 日）。综合分是三项分位的均值。低位：综合分 <20 且至少 75% 的项 ≤35；偏低：<40 且至少 50% ≤35；高位：≥80 且至少 75% ≥65；偏高：≥60 且至少 50% ≥65；否则中性。任一项算不出则为预热。')
+        st.write(f'近 4 周成本迁移：比较相隔 4 个自然周的读数。均成本变化达到 ±{MEAN_MOVE_PCT:g}% 才标上移或下移；'
+                 f'90% 成本带宽用上下界之差（元），相对变化达到 ±{BAND_MOVE_PCT:g}% 才标变宽或收窄。'
+                 '这些是读图阈值，不是经过回测的交易规则。旧峰带始终用同一组价格上下界。')
         st.write('0.85 是模型假设，不是测得的持仓比例。前复权历史可能被事后调整；筹码还受历史起点和分箱影响。区位用的长序列与筹码用的短序列可能来自不同行情源，收盘价会有很小差别。不能识别持有人、真实成交成本或主力行为，不作买卖信号。')
 
 
