@@ -12,7 +12,7 @@ from numpy.lib.stride_tricks import sliding_window_view as swv
 from plotly.subplots import make_subplots
 import streamlit as st
 
-VERSION = 'V1.3'
+VERSION = 'V1.4'
 CN = timezone(timedelta(hours=8))
 START = '2022-01-01'          # 筹码估算仍从此时起，与 V1.0 相同
 COL = ['日期', '开盘', '最高', '最低', '收盘', '换手率']
@@ -462,13 +462,23 @@ def combined_sentence(tier, chip, asof_zone, asof_chip):
     return core + '仅作位置参考，不是买卖信号。'
 
 
+def loss_side(grid, close):
+    # 成本等于收盘时不计入套牢盘，与现有获利盘的 <= 口径互补。
+    return grid > close
+
+
 def chip_plot(grid, weeks, marks, daily=False):
     cur, old, _ = comparisons(grid, weeks, marks, daily)
     latest = marks[-1] * 100
     fig = go.Figure()
-    fig.add_bar(x=grid, y=latest, width=grid * .0048, name=f"当前 · {cur['date']:%m-%d}",
-                marker_color=np.where(grid <= cur['close'], '#38bda9', '#6b86b5'),
-                hovertemplate='价格 %{x:.2f}<br>估算占比 %{y:.2f}%<extra></extra>')
+    loss = loss_side(grid, cur['close'])
+    for name, color, mask in (
+        ('当前未套牢盘', '#38bda9', ~loss),
+        ('当前估算套牢盘', '#6b86b5', loss),
+    ):
+        fig.add_bar(x=grid[mask], y=latest[mask], width=grid[mask] * .0048,
+                    name=name, marker_color=color,
+                    hovertemplate=name + '<br>成本价 %{x:.2f} 元<br>估算占比 %{y:.2f}%<extra></extra>')
     older = DAILY_REFERENCE if daily else WEEKLY_REFERENCE
     for label, (r, h) in old.items():
         color, dash = ('#ae91fa', 'dot') if label == older else ('#edaa35', 'dash')
@@ -479,7 +489,7 @@ def chip_plot(grid, weeks, marks, daily=False):
     if active.size:
         fig.update_xaxes(range=[grid[active[0]] * .96, grid[active[-1]] * 1.04])
     fig.add_vline(x=cur['close'], line_color='#c7d2de', line_dash='dash')
-    fig.update_layout(height=355, dragmode=False, margin=dict(l=8, r=8, t=10, b=8),
+    fig.update_layout(height=380, barmode='overlay', dragmode=False, margin=dict(l=8, r=8, t=10, b=8),
                       legend=dict(orientation='h', y=-.25), xaxis_title='前复权价格（元）', yaxis_title='估算占比 %')
     return fig
 
@@ -647,6 +657,9 @@ def main():
     a.metric('估算获利盘占比', f"{cur['profit']:.1f}%")
     b.metric('90% 估算成本区间', f"{cur['p05']:.2f}–{cur['p95']:.2f}")
     render_migration(weeks, marks, change, daily)
+    loss_pct = float(marks[-1][loss_side(grid, cur['close'])].sum() * 100)
+    st.markdown(f"**估算套牢盘：{loss_pct:.1f}%**")
+    st.caption(f"{cur['date']:%Y-%m-%d} 收盘 {cur['close']:.2f} 元（白色竖虚线）。蓝灰柱合计为套牢盘，只计成本高于收盘价的部分。")
     st.plotly_chart(chip_plot(grid, weeks, marks, daily), config={'displayModeBar': False, 'scrollZoom': False})
     if change is not None:
         position = '上方' if change['lo'] > cur['close'] else '下方' if change['hi'] < cur['close'] else '现价所在的'
