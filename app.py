@@ -12,7 +12,7 @@ from numpy.lib.stride_tricks import sliding_window_view as swv
 from plotly.subplots import make_subplots
 import streamlit as st
 
-VERSION = 'V1.2'
+VERSION = 'V1.3'
 CN = timezone(timedelta(hours=8))
 START = '2022-01-01'          # 筹码估算仍从此时起，与 V1.0 相同
 COL = ['日期', '开盘', '最高', '最低', '收盘', '换手率']
@@ -30,6 +30,9 @@ CHIP_PROFIT_HIGH = 70         # 获利盘高于此为筹码偏高
 CHIP_BELOW_COST = 0.05        # 收盘比估算均成本低至少 5%，视为明显低于
 ZONE_READY_BARS = 999        # MA250 的 750 日分位所需最少日线数
 MIGRATION_WEEKS = 4
+DAILY_LOOKBACKS = (5, 20)
+DAILY_REFERENCE = '20 个交易日前'
+WEEKLY_REFERENCE = '约26周前'
 MEAN_MOVE_PCT = 2.0
 BAND_MOVE_PCT = 10.0
 ZONE_LOW = {'低位', '偏低'}
@@ -43,6 +46,17 @@ def latest_week(now=None):
     if d == fri and (now.hour, now.minute) < (16, 0):
         fri -= timedelta(days=7)
     return fri
+
+
+def latest_daily(now=None):
+    # 北京时间 16:00 后才允许当日日线；实际日期仍以行情源为准。
+    now = now or datetime.now(CN)
+    d = now.date()
+    if (now.hour, now.minute) < (16, 0):
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
 
 
 def run_with_timeout(fn, timeout, label):
@@ -239,7 +253,7 @@ def deposit(grid, low, high, middle):
     return w / w.sum()
 
 
-def simulate(d, decay=.85):
+def simulate(d, decay=.85, daily=False):
     lk = np.floor(np.log(d['最低'].min()) / GRID_LOG_STEP)
     hk = np.ceil(np.log(d['最高'].max()) / GRID_LOG_STEP)
     if hk - lk > 4500:
@@ -248,7 +262,8 @@ def simulate(d, decay=.85):
     chips = None
     marks = []
     weeks = []
-    for week, g in d.groupby(d.index.to_period('W-FRI')):
+    period = 'D' if daily else 'W-FRI'
+    for sample, g in d.groupby(d.index.to_period(period)):
         for row in g.itertuples(index=False, name=None):
             o, h, l, c, t = row
             w = float(np.clip(t / 100, 0, 1)) * decay
@@ -261,7 +276,7 @@ def simulate(d, decay=.85):
         c = float(g['收盘'].iloc[-1])
         cum = np.cumsum(chips)
         lo, hi = grid[np.minimum(np.searchsorted(cum, [.05, .95]), len(grid) - 1)]
-        weeks.append(dict(date=g.index[-1], week=week.end_time.normalize(), open=g['开盘'].iloc[0],
+        weeks.append(dict(date=g.index[-1], week=sample.end_time.normalize(), open=g['开盘'].iloc[0],
              high=g['最高'].max(), low=g['最低'].min(), close=c, mean=float(grid @ chips),
              profit=float(chips[grid <= c].sum() * 100), p05=lo, p95=hi,
              width90=(hi - lo) / (hi + lo) * 100))
@@ -280,26 +295,37 @@ def old_peak_band(grid, reference, current):
             'current': float(current[mask].sum() * 100)}
 
 
-def comparisons(grid, weeks, marks):
+def comparisons(grid, weeks, marks, daily=False):
     now = weeks.iloc[-1]
     old = {}
-    for label, n in [('约13周前', 13), ('约26周前', 26)]:
-        dates = np.flatnonzero(weeks['week'].le(now['week'] - pd.Timedelta(weeks=n)).to_numpy())
-        if dates.size:
-            i = int(dates[-1])
-            old[label] = (weeks.iloc[i], marks[i])
-    change = old_peak_band(grid, old['约26周前'][1], marks[-1]) if '约26周前' in old else None
+    if daily:
+        for n in DAILY_LOOKBACKS:
+            if len(weeks) > n:
+                old[f'{n} 个交易日前'] = (weeks.iloc[-1 - n], marks[-1 - n])
+    else:
+        for label, n in [('约13周前', 13), (WEEKLY_REFERENCE, 26)]:
+            dates = np.flatnonzero(weeks['week'].le(now['week'] - pd.Timedelta(weeks=n)).to_numpy())
+            if dates.size:
+                i = int(dates[-1])
+                old[label] = (weeks.iloc[i], marks[i])
+    ref = DAILY_REFERENCE if daily else WEEKLY_REFERENCE
+    change = old_peak_band(grid, old[ref][1], marks[-1]) if ref in old else None
     return now, old, change
 
 
-def migration_snapshot(weeks, marks, change):
-    # 按四个自然周找对照，不拿更早一周替代。
+def migration_snapshot(weeks, marks, change, daily=False):
     cur = weeks.iloc[-1]
-    target = cur['week'] - pd.Timedelta(weeks=MIGRATION_WEEKS)
-    ix = np.flatnonzero(weeks['week'].eq(target).to_numpy())
-    if not ix.size:
-        return None
-    i = int(ix[-1])
+    if daily:
+        i = len(weeks) - 1 - DAILY_LOOKBACKS[0]
+        if i < 0:
+            return None
+    else:
+        # 按四个自然周找对照，不拿更早一周替代。
+        target = cur['week'] - pd.Timedelta(weeks=MIGRATION_WEEKS)
+        ix = np.flatnonzero(weeks['week'].eq(target).to_numpy())
+        if not ix.size:
+            return None
+        i = int(ix[-1])
     prev = weeks.iloc[i]
     mean_pct = float((cur['mean'] / prev['mean'] - 1) * 100)
     w0, w1 = (float(row['p95'] - row['p05']) for row in (prev, cur))
@@ -320,11 +346,11 @@ def price_band_text(change):
     return f"{change['lo']:.2f}–{change['hi']:.2f} 元"
 
 
-def render_migration(weeks, marks, change):
-    st.subheader('近 4 周成本迁移')
-    snapshot = migration_snapshot(weeks, marks, change)
+def render_migration(weeks, marks, change, daily=False):
+    st.subheader('近 5 个交易日成本迁移' if daily else '近 4 周成本迁移')
+    snapshot = migration_snapshot(weeks, marks, change, daily)
     if snapshot is None:
-        st.caption('四周前没有可比的周线读数，暂不判断。')
+        st.caption('没有足够的历史读数，暂不判断。' if daily else '四周前没有可比的周线读数，暂不判断。')
         return
     prev, cur, pct, w0, w1, mean_label, width_label, band_before = snapshot
     st.markdown(f'**{mean_label}，{width_label}**')
@@ -335,7 +361,7 @@ def render_migration(weeks, marks, change):
         st.markdown(f"- 同一旧峰带（{price_band_text(change)}）："
                     f"{band_before:.1f}% → {change['current']:.1f}%")
     else:
-        st.caption('约 26 周前的参考历史不足，暂无旧峰带。')
+        st.caption('20 个交易日前的参考历史不足，暂无旧峰带。' if daily else '约 26 周前的参考历史不足，暂无旧峰带。')
 
 
 def rsi(s, n):
@@ -436,14 +462,16 @@ def combined_sentence(tier, chip, asof_zone, asof_chip):
     return core + '仅作位置参考，不是买卖信号。'
 
 
-def chip_plot(grid, weeks, marks):
-    cur, old, _ = comparisons(grid, weeks, marks)
+def chip_plot(grid, weeks, marks, daily=False):
+    cur, old, _ = comparisons(grid, weeks, marks, daily)
     latest = marks[-1] * 100
     fig = go.Figure()
     fig.add_bar(x=grid, y=latest, width=grid * .0048, name=f"当前 · {cur['date']:%m-%d}",
                 marker_color=np.where(grid <= cur['close'], '#38bda9', '#6b86b5'),
                 hovertemplate='价格 %{x:.2f}<br>估算占比 %{y:.2f}%<extra></extra>')
-    for (label, (r, h)), color, dash in zip(old.items(), ['#edaa35', '#ae91fa'], ['dash', 'dot']):
+    older = DAILY_REFERENCE if daily else WEEKLY_REFERENCE
+    for label, (r, h) in old.items():
+        color, dash = ('#ae91fa', 'dot') if label == older else ('#edaa35', 'dash')
         fig.add_scatter(x=grid, y=h * 100, name=f"{label} · {r['date']:%Y-%m-%d}",
                         line=dict(color=color, dash=dash, width=2),
                         hovertemplate='价格 %{x:.2f}<br>估算占比 %{y:.2f}%')
@@ -456,15 +484,17 @@ def chip_plot(grid, weeks, marks):
     return fig
 
 
-def trend_plot(weeks):
-    w = weeks.tail(104)
+def trend_plot(weeks, daily=False):
+    w = weeks.tail(120 if daily else 104)
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=(.68, .32), vertical_spacing=.08)
     fig.add_trace(go.Candlestick(x=w.date, open=w.open, high=w.high, low=w.low, close=w.close,
-             increasing_line_color='#e66b72', decreasing_line_color='#39b6a1', name='周线'), row=1, col=1)
+             increasing_line_color='#e66b72', decreasing_line_color='#39b6a1', name='日线' if daily else '周线'), row=1, col=1)
     fig.add_scatter(x=w.date, y=w['mean'], name='估算平均成本', line_color='#edaa35', row=1, col=1)
     fig.add_scatter(x=w.date, y=w.profit, name='估算获利盘占比', line_color='#55c3b4', row=2, col=1)
     fig.update_layout(height=460, dragmode=False, margin=dict(l=8, r=8, t=10, b=8), legend=dict(orientation='h', y=-.17))
     fig.update_xaxes(rangeslider_visible=False)
+    if daily:
+        fig.update_xaxes(rangebreaks=[dict(bounds=['sat', 'mon'])])
     fig.update_yaxes(range=[0, 100], ticksuffix='%', row=2, col=1)
     return fig
 
@@ -531,39 +561,46 @@ def render_reading(zs, chip, why, cur, zone_note):
 def main():
     st.set_page_config(page_title=f'山河筹镜 {VERSION}', layout='centered')
     st.title('山河筹镜')
-    st.caption(f'{VERSION} ｜ 周线筹码观察 + 五档区位 · 模型估算，不是持仓实录，不是买卖信号')
+    st.caption(f'{VERSION} ｜ 日线／周线筹码观察 + 五档区位 · 模型估算，不是持仓实录，不是买卖信号')
     st.write('比较同一只股票的成本分布有没有上移、下移或收窄，并对照猎手的五档区位。')
+    mode = st.radio('观察周期', ('周线', '日线'), horizontal=True)
+    daily = mode == '日线'
+    result_key = 'chips_' + mode
     picks = {'深科技 000021': '000021', '南大光电 300346': '300346', '晶瑞电材 300655': '300655', '输入其他代码': ''}
+    limit = latest_daily() if daily else latest_week()
+    st.caption('日线：只看收盘，比较 5、20 个交易日前。' if daily else '周线：只看已结束的周，比较约 13、26 周前。')
     with st.form('load'):
         selected = st.selectbox('常用股票', list(picks))
         custom = st.text_input('其他沪深代码（填了优先用）', placeholder='例如 600519', max_chars=6)
         with st.expander('行情日期与备用 CSV'):
-            end = st.date_input('截至哪一周（选该周周五）', latest_week(), min_value=pd.Timestamp('2022-07-01').date(), max_value=latest_week())
+            end = st.date_input('截至哪一天' if daily else '截至哪一周（选该周周五）', limit,
+                                min_value=pd.Timestamp('2022-07-01').date(), max_value=limit,
+                                key='end_' + mode)
             uploaded = st.file_uploader('前复权日线 CSV（可选）')
             st.caption('字段：日期、开盘、最高、最低、收盘、换手率、代码、复权。换手率填百分数：3.2 表示 3.2%。筹码仍从 2022 年起算；五档区位另取更长日线。')
         run = st.form_submit_button('生成筹码对比', type='primary')
     demo = st.button('先看演示（模拟数据）')
     if demo:
-        cutoff = latest_week()
+        cutoff = limit
         d = demo_prices(cutoff)
-        grid, weeks, marks = simulate(d)
+        grid, weeks, marks = simulate(d, daily=daily)
         zs = _zone_state(d['收盘'], weeks.iloc[-1]['date'])
-        st.session_state['chips'] = ('DEMO', cutoff, '模拟数据 · 非真实行情', d.index[0].date(),
+        st.session_state[result_key] = ('DEMO', cutoff, '模拟数据 · 非真实行情', d.index[0].date(),
                                      grid, weeks, marks, zs, '演示序列约 1200 个工作日，非真实行情。', [])
     if run:
-        st.session_state.pop('chips', None)
+        st.session_state.pop(result_key, None)
         code = custom.strip() or picks[selected]
         if not CODE.fullmatch(code):
             st.error('请输入一只有效的沪深 A 股六位代码。')
             return
-        cutoff = end - timedelta(days=(end.weekday() - 4) % 7)
+        cutoff = min(end, limit) if daily else end - timedelta(days=(end.weekday() - 4) % 7)
         try:
-            with st.spinner('读取日线并计算周末成本分布与五档区位…'):
+            with st.spinner(f'读取日线并计算{mode}成本分布与五档区位…'):
                 if uploaded is not None:
                     d, source = from_csv(uploaded.getvalue(), code, cutoff), '手动 CSV'
                 else:
                     d, source = online(code, cutoff)
-                grid, weeks, marks = simulate(d)
+                grid, weeks, marks = simulate(d, daily=daily)
                 zone_note, zone_errors = '', []
                 try:
                     asof_chip = weeks.iloc[-1]['date']
@@ -576,27 +613,30 @@ def main():
                     zs = _zone_state(pd.Series(dtype=float, name='收盘'), weeks.iloc[-1]['date'])
                     zone_note = '未取得可用的区位长序列。'
                     zone_errors = [str(zexc)]
-            st.session_state['chips'] = (code, cutoff, source, d.index[0].date(),
+            st.session_state[result_key] = (code, cutoff, source, d.index[0].date(),
                                          grid, weeks, marks, zs, zone_note, zone_errors)
         except (ValueError, KeyError, OSError) as exc:
             st.error('未能生成筹码对比。可稍后重试，或用带换手率的前复权日线 CSV。')
             with st.expander('查看原因'):
                 st.text(str(exc))
             return
-    if 'chips' not in st.session_state:
-        st.info('选一只股票，点「生成筹码对比」。默认不使用尚未收完的本周行情。')
+    if result_key not in st.session_state:
+        st.info(f'选一只股票，点「生成筹码对比」查看{mode}结果。')
         return
-    code, cutoff, source, start, grid, weeks, marks, zs, zone_note, zone_errors = st.session_state['chips']
-    cur, old, change = comparisons(grid, weeks, marks)
+    code, cutoff, source, start, grid, weeks, marks, zs, zone_note, zone_errors = st.session_state[result_key]
+    cur, old, change = comparisons(grid, weeks, marks, daily)
     chip, why = chip_position(cur)
-    st.subheader(f"{NAMES.get(code, '演示' if code == 'DEMO' else code)} · 成本分布")
-    st.caption(f"{code} ｜ {source} ｜ 日线 {start} 至 {cur['date']:%Y-%m-%d} ｜ 目标周五 {cutoff}")
-    if cur['date'].date() < cutoff - timedelta(days=4):
+    st.subheader(f"{NAMES.get(code, '演示' if code == 'DEMO' else code)} · {mode}成本分布")
+    target_label = '目标日期' if daily else '目标周五'
+    st.caption(f"{code} ｜ {source} ｜ 日线 {start} 至 {cur['date']:%Y-%m-%d} ｜ {target_label} {cutoff}")
+    if daily and cur['date'].date() != cutoff:
+        st.warning('没有目标日的行情，可能是休市、停牌或数据延迟。以下仅为所示日期的读数。')
+    elif not daily and cur['date'].date() < cutoff - timedelta(days=4):
         st.warning('最新行情早于目标周。可能是节假日、停牌或数据延迟，不当作目标周的读数。')
-    elif cur['date'].date() != cutoff:
+    elif not daily and cur['date'].date() != cutoff:
         st.caption('目标周五没有读到该股日线，可能是休市、停牌或数据延迟；估算仅截至上方显示的最后一根日线。')
     if len(old) < 2:
-        st.info('历史不足时，只画已有的时点，不拿第一周冒充历史对照。')
+        st.info('历史不足时，只画已有的时点，不用更早或更近的数据代替。')
     render_reading(zs, chip, why, cur, zone_note)
     if zone_errors:
         with st.expander('查看区位取数原因'):
@@ -606,28 +646,29 @@ def main():
     b.metric('估算平均成本', f"{cur['mean']:.2f} 元")
     a.metric('估算获利盘占比', f"{cur['profit']:.1f}%")
     b.metric('90% 估算成本区间', f"{cur['p05']:.2f}–{cur['p95']:.2f}")
-    render_migration(weeks, marks, change)
-    st.plotly_chart(chip_plot(grid, weeks, marks), config={'displayModeBar': False, 'scrollZoom': False})
+    render_migration(weeks, marks, change, daily)
+    st.plotly_chart(chip_plot(grid, weeks, marks, daily), config={'displayModeBar': False, 'scrollZoom': False})
     if change is not None:
         position = '上方' if change['lo'] > cur['close'] else '下方' if change['hi'] < cur['close'] else '现价所在的'
         st.markdown(f"**{position}旧成本带 {price_band_text(change)}："
                     f"估算占比 {change['previous']:.1f}% → {change['current']:.1f}%**")
-        ref_day = old['约26周前'][0]['date']
+        ref_day = old[DAILY_REFERENCE if daily else WEEKLY_REFERENCE][0]['date']
         st.caption(f"对比 {ref_day:%Y-%m-%d} 与当前。以当时的主峰 {change['peak']:.2f} 元为中心，"
                    "上下各 5%。不代表原持有人留仓，也不是买卖价位。")
-    with st.expander('看周线与成本变化', expanded=False):
-        st.plotly_chart(trend_plot(weeks), config={'displayModeBar': False, 'scrollZoom': False})
+    with st.expander(f'看{mode}与成本变化', expanded=False):
+        st.plotly_chart(trend_plot(weeks, daily), config={'displayModeBar': False, 'scrollZoom': False})
     view = weeks[['date', 'close', 'mean', 'profit', 'p05', 'p95', 'width90']].copy()
     view['date'] = view['date'].dt.strftime('%Y-%m-%d')
     view.columns = ['行情日期', '收盘', '估算平均成本', '估算获利盘%', '成本P05', '成本P95', '相对带宽%']
     view.insert(0, '行情来源', source)
-    st.download_button('下载周线估算 CSV', view.round(3).to_csv(index=False).encode('utf-8-sig'),
-                       f'筹镜_{code}_{cutoff}.csv', mime='text/csv')
+    fname = f'筹镜_{code}_日线_{cutoff}.csv' if daily else f'筹镜_{code}_{cutoff}.csv'
+    st.download_button(f'下载{mode}估算 CSV', view.round(3).to_csv(index=False).encode('utf-8-sig'),
+                       fname, mime='text/csv')
     with st.expander('计算方法与局限'):
-        st.write('筹码：使用前复权日线和当日换手率，起始于 2022-01-01（与 V1.0 相同）。按日以同一比例减少旧分布并加入新分布：比例为当日换手率（最多 100%）× 0.85。新分布在当日高低价之间做三角近似，最终按周观察。')
+        st.write('筹码：使用前复权日线和当日换手率，起始于 2022-01-01（与 V1.0 相同）。按日以同一比例减少旧分布并加入新分布：比例为当日换手率（最多 100%）× 0.85。新分布在当日高低价之间做三角近似，日线视图取每个交易日收盘，周线取每周最后一根日线。默认北京时间 16:00 后才纳入当日日线；休市和停牌以实际取数日期为准。')
         st.write('筹码位置：获利盘低于 30%，或收盘比估算均成本低至少 5%，记为筹码偏低；获利盘高于 70%，记为筹码偏高；其余为筹码中性。')
         st.write('五档区位：与猎手 V4.2 相同，用更长的前复权收盘价（优先腾讯分页，约 3000 根）。三项为价格分位（500/750 日均值）、RSI135 分位（750 日）、MA250 偏离分位（750 日）。综合分是三项分位的均值。低位：综合分 <20 且至少 75% 的项 ≤35；偏低：<40 且至少 50% ≤35；高位：≥80 且至少 75% ≥65；偏高：≥60 且至少 50% ≥65；否则中性。任一项算不出则为预热。')
-        st.write(f'近 4 周成本迁移：比较相隔 4 个自然周的读数。均成本变化达到 ±{MEAN_MOVE_PCT:g}% 才标上移或下移；'
+        st.write(f'成本迁移：日线比较相隔 5 根有效日线，周线比较相隔 4 个自然周的读数。均成本变化达到 ±{MEAN_MOVE_PCT:g}% 才标上移或下移；'
                  f'90% 成本带宽用上下界之差（元），相对变化达到 ±{BAND_MOVE_PCT:g}% 才标变宽或收窄。'
                  '这些是读图阈值，不是经过回测的交易规则。旧峰带始终用同一组价格上下界。')
         st.write('0.85 是模型假设，不是测得的持仓比例。前复权历史可能被事后调整；筹码还受历史起点和分箱影响。区位用的长序列与筹码用的短序列可能来自不同行情源，收盘价会有很小差别。不能识别持有人、真实成交成本或主力行为，不作买卖信号。')
